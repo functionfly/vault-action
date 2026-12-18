@@ -1,0 +1,18 @@
+# The composite action's scripts run on a Linux runner.
+#
+# A CRLF line ending in a bash script is a runtime error, not a style
+# preference: bash reads the carriage return as part of the command, so
+# `source "$ACTION_DIR/fetch-secrets.sh"` fails on the first line.
+#
+# `* text=auto eol=lf` normalises every text file to LF in the working
+# tree, and the shell scripts are marked executable explicitly because
+# git does not track the executable bit on Windows checkouts.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.mjs text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+
+*.sh text eol=lf
+*.sh  mode 100755
