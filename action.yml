@@ -1,0 +1,135 @@
+name: 'FunctionFly Vault Action'
+description: 'Fetch secrets from the FunctionFly vault and export them as environment variables'
+author: 'FunctionFly'
+branding:
+  icon: 'lock'
+  color: 'blue'
+
+inputs:
+  api-key:
+    description: 'FunctionFly API token (recommend: ${{ secrets.FUNCTIONFLY_API_KEY }})'
+    required: true
+  api-url:
+    description: 'FunctionFly API base URL'
+    required: false
+    default: 'https://api.functionfly.com'
+  tenant-id:
+    description: 'Tenant UUID owning the vault secrets'
+    required: true
+  secrets:
+    description: 'Newline-separated "ENV_VAR: secret-uuid" pairs to fetch'
+    required: true
+  refresh-interval:
+    description: 'For long workflows, refresh credentials this often (e.g. 30m). 0 = no refresh. The refresher runs in the background for the rest of the job; see the README for how to stop it.'
+    required: false
+    default: '0'
+  export-vars:
+    description: 'Newline-separated list of ENV_VAR names to export to subsequent steps'
+    required: true
+  vault-passphrase:
+    description: 'Vault passphrase used to decrypt zero-knowledge payloads (recommend: ${{ secrets.FUNCFLY_VAULT_PASSPHRASE }}). When set, secrets are decrypted in-step and plaintext env vars are exported; when empty, raw encrypted payloads are exported for downstream manual decryption.'
+    required: false
+    default: ''
+  fail-on-missing:
+    description: 'Fail the workflow if any requested secret is missing or unreachable'
+    required: false
+    default: 'true'
+  node-version:
+    description: 'Node.js version used to run the bundled decrypt helper (>= 18)'
+    required: false
+    default: '20'
+
+outputs:
+  fetched-count:
+    description: 'Number of secrets successfully fetched'
+    value: ${{ steps.fetch.outputs.fetched-count }}
+  refreshed-count:
+    description: 'Number of secrets refreshed by the refresh step (the background refresher keeps refreshing for the rest of the job; see the refresh log)'
+    value: ${{ steps.refresh.outputs.refreshed-count }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Validate inputs
+      id: validate
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -z "${{ inputs.api-key }}" ]; then
+          echo "::error::api-key is required"
+          exit 1
+        fi
+        if [ -z "${{ inputs.tenant-id }}" ]; then
+          echo "::error::tenant-id is required"
+          exit 1
+        fi
+        if [ -z "${{ inputs.secrets }}" ]; then
+          echo "::error::secrets input is empty"
+          exit 1
+        fi
+        if [ -z "${{ inputs.export-vars }}" ]; then
+          echo "::error::export-vars input is empty"
+          exit 1
+        fi
+        echo "Inputs look good."
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Fetch secrets
+      id: fetch
+      shell: bash
+      env:
+        FFLY_API_KEY: ${{ inputs.api-key }}
+        FFLY_API_URL: ${{ inputs.api-url }}
+        FFLY_TENANT_ID: ${{ inputs.tenant-id }}
+        FFLY_SECRETS: ${{ inputs.secrets }}
+        FFLY_FAIL_ON_MISSING: ${{ inputs.fail-on-missing }}
+        FFLY_PASSPHRASE: ${{ inputs.vault-passphrase }}
+      run: |
+        set -euo pipefail
+        export ACTION_DIR="${GITHUB_ACTION_PATH}"
+        # shellcheck source=./fetch-secrets.sh
+        source "$ACTION_DIR/fetch-secrets.sh"
+        ffly_fetch_and_export
+        echo "fetched-count=$FFLY_FETCHED_COUNT" >> "$GITHUB_OUTPUT"
+        echo "✓ Fetched $FFLY_FETCHED_COUNT secret(s) ($FFLY_DECRYPTED_COUNT decrypted in-step)"
+
+    - name: Refresh credentials (optional)
+      id: refresh
+      if: inputs.refresh-interval != '0'
+      shell: bash
+      env:
+        FFLY_API_KEY: ${{ inputs.api-key }}
+        FFLY_API_URL: ${{ inputs.api-url }}
+        FFLY_TENANT_ID: ${{ inputs.tenant-id }}
+        FFLY_SECRETS: ${{ inputs.secrets }}
+        FFLY_FAIL_ON_MISSING: ${{ inputs.fail-on-missing }}
+        FFLY_PASSPHRASE: ${{ inputs.vault-passphrase }}
+        FFLY_REFRESH_INTERVAL: ${{ inputs.refresh-interval }}
+      run: |
+        set -euo pipefail
+        export ACTION_DIR="${GITHUB_ACTION_PATH}"
+        # shellcheck source=./fetch-secrets.sh
+        source "$ACTION_DIR/fetch-secrets.sh"
+
+        # One synchronous cycle: the exported values are current and the
+        # refresh count reflects a real cycle rather than a hard-coded 0.
+        ffly_fetch_and_export
+        echo "refreshed-count=$FFLY_FETCHED_COUNT" >> "$GITHUB_OUTPUT"
+
+        # Then keep refreshing in the background for the rest of the job.
+        # The child is fully detached — its stdio is redirected to a log
+        # file so it does not hold this step's output pipe open, and the
+        # step's shell does not wait for it.
+        pid_file="$RUNNER_TEMP/ffly-vault-refresh.pid"
+        log_file="$RUNNER_TEMP/ffly-vault-refresh.log"
+        mkdir -p "$(dirname "$pid_file")"
+        FFLY_ACTION_DIR="$ACTION_DIR" \
+        FFLY_REFRESH_PID_FILE="$pid_file" \
+        nohup bash "$ACTION_DIR/refresh-loop.sh" >> "$log_file" 2>&1 < /dev/null &
+        echo $! > "$pid_file"
+        disown 2>/dev/null || true
+        echo "Background refresh started (pid $(cat "$pid_file")) every $FFLY_REFRESH_INTERVAL — log: $log_file"
