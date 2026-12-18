@@ -6,6 +6,12 @@ in your workflow.
 
 [vault]: https://github.com/functionfly/functionfly
 
+**Published.** This action lives in its own public repository,
+[`functionfly/vault-action`](https://github.com/functionfly/vault-action),
+and the `v1` tag is what a workflow references. The copy in this
+repository is the source of truth; the published repository is what a
+reader installs.
+
 ## Quick start
 
 ```yaml
